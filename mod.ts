@@ -452,12 +452,30 @@ export function renderTextItems(
 /** Helper to get the console size and return undefined if it's not available. */
 export function maybeConsoleSize(): ConsoleSize | undefined {
   try {
-    for (const stream of [process.stdout, process.stderr]) {
-      if (stream.isTTY) {
-        return {
-          columns: stream.columns,
-          rows: stream.rows,
-        };
+    if (typeof process === "undefined" || process == null) {
+      return undefined;
+    }
+    // prefer stderr since staticText writes there, falling back to stdout
+    for (const streamName of ["stderr", "stdout"] as const) {
+      try {
+        const stream = process[streamName];
+        if (!stream?.isTTY) {
+          continue;
+        }
+        const columns = stream.columns;
+        const rows = stream.rows;
+        if (
+          typeof columns === "number" &&
+          typeof rows === "number" &&
+          Number.isInteger(columns) &&
+          Number.isInteger(rows) &&
+          columns > 0 &&
+          rows > 0
+        ) {
+          return { columns, rows };
+        }
+      } catch {
+        // try the next stream
       }
     }
     return undefined;
