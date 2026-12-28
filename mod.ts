@@ -35,6 +35,8 @@ const scopesSymbol = Symbol();
 const getItemsSymbol = Symbol();
 const renderOnceSymbol = Symbol();
 const onItemsChangedEventsSymbol = Symbol();
+const isDisposedSymbol = Symbol();
+const notifyItemsChangedSymbol = Symbol();
 
 export class StaticTextScope implements Disposable {
   #container: StaticTextContainer;
@@ -42,6 +44,9 @@ export class StaticTextScope implements Disposable {
   #disposed = false;
 
   constructor(container: StaticTextContainer) {
+    if (container[isDisposedSymbol]) {
+      throw new Error("Cannot use a disposed StaticTextContainer.");
+    }
     this.#container = container;
     this.#container[scopesSymbol].push(this);
   }
@@ -89,7 +94,7 @@ export class StaticTextScope implements Disposable {
   /** Sets the text or items for this scope. */
   setText(textOrItems: ReadonlyArray<TextItem> | string | DeferredItem): void;
   setText(textOrItems: ReadonlyArray<TextItem> | string | DeferredItem): void {
-    if (this.#disposed) {
+    if (this.#disposed || this.#container[isDisposedSymbol]) {
       return;
     }
     if (typeof textOrItems === "string") {
@@ -107,21 +112,7 @@ export class StaticTextScope implements Disposable {
   }
 
   #notifyContainerOnItemsChanged() {
-    let firstError: unknown;
-    let hasError = false;
-    for (const onChanged of this.#container[onItemsChangedEventsSymbol]) {
-      try {
-        onChanged();
-      } catch (err) {
-        if (!hasError) {
-          firstError = err;
-          hasError = true;
-        }
-      }
-    }
-    if (hasError) {
-      throw firstError;
-    }
+    this.#container[notifyItemsChangedSymbol]();
   }
 
   /** Logs the provided text above the static text. */
@@ -144,12 +135,13 @@ export class StaticTextScope implements Disposable {
   }
 }
 
-export class StaticTextContainer {
+export class StaticTextContainer implements Disposable {
   readonly #container = new RustyStaticTextContainer();
   private readonly [scopesSymbol]: StaticTextScope[] = [];
   readonly #getConsoleSize: () => ConsoleSize | undefined;
   readonly #onWriteText: (text: string) => void;
   private readonly [onItemsChangedEventsSymbol]: Set<() => void> = new Set();
+  private [isDisposedSymbol] = false;
 
   constructor(
     onWriteText: (text: string) => void,
@@ -159,6 +151,20 @@ export class StaticTextContainer {
     this.#getConsoleSize = getConsoleSize;
   }
 
+  [Symbol.dispose]() {
+    if (this[isDisposedSymbol]) {
+      return;
+    }
+    this[isDisposedSymbol] = true;
+    this[scopesSymbol].length = 0;
+    try {
+      this[notifyItemsChangedSymbol]();
+    } finally {
+      this[onItemsChangedEventsSymbol].clear();
+      this.#container.free();
+    }
+  }
+
   /** If any scope has text or items. */
   hasText(): boolean {
     return this[scopesSymbol].some((s) => s[getItemsSymbol]().length > 0);
@@ -166,6 +172,7 @@ export class StaticTextContainer {
 
   /** Creates a scope which can be used to set the text for. */
   createScope(): StaticTextScope {
+    this.#assertNotDisposed();
     return new StaticTextScope(this);
   }
 
@@ -185,14 +192,18 @@ export class StaticTextContainer {
     textOrItems: ReadonlyArray<TextItem> | string,
     size?: ConsoleSize,
   ) {
+    this.#assertNotDisposed();
     size ??= this.getConsoleSize();
+    if (this[isDisposedSymbol]) {
+      return;
+    }
     let detailedItem: WasmTextItem[];
     if (typeof textOrItems === "string") {
       detailedItem = [{ text: textOrItems }];
     } else {
       detailedItem = Array.from(resolveItems(textOrItems, size));
     }
-    if (detailedItem.length === 0) {
+    if (detailedItem.length === 0 || this[isDisposedSymbol]) {
       return;
     }
     this.withTempClear(() => {
@@ -202,12 +213,21 @@ export class StaticTextContainer {
 
   /** Clears the displayed text for the provided action. */
   withTempClear(action: () => void, size?: ConsoleSize) {
+    this.#assertNotDisposed();
     size ??= this.getConsoleSize();
+    if (this[isDisposedSymbol]) {
+      return;
+    }
     this.clear(size);
+    if (this[isDisposedSymbol]) {
+      return;
+    }
     try {
       action();
     } finally {
-      this.refresh(size);
+      if (!this[isDisposedSymbol]) {
+        this.refresh(size);
+      }
     }
   }
 
@@ -233,7 +253,11 @@ export class StaticTextContainer {
    * Note: this is a low level method. Prefer calling `.clear()` instead.
    */
   renderClearText(size?: ConsoleSize): string | undefined {
+    this.#assertNotDisposed();
     size = size ?? this.#getConsoleSize();
+    if (this[isDisposedSymbol]) {
+      return undefined;
+    }
     return this.#container.clear_text(size?.columns, size?.rows);
   }
 
@@ -243,14 +267,48 @@ export class StaticTextContainer {
    * Note: This is a low level method. Prefer calling `.refresh()` instead.
    */
   renderRefreshText(size?: ConsoleSize): string | undefined {
+    this.#assertNotDisposed();
     size ??= this.#getConsoleSize();
+    if (this[isDisposedSymbol]) {
+      return undefined;
+    }
     const items = Array.from(this.#resolveItems(size));
+    if (this[isDisposedSymbol]) {
+      return undefined;
+    }
     return this.#container.render_text(items, size?.columns, size?.rows);
+  }
+
+  #assertNotDisposed() {
+    if (this[isDisposedSymbol]) {
+      throw new Error("Cannot use a disposed StaticTextContainer.");
+    }
+  }
+
+  private [notifyItemsChangedSymbol]() {
+    let firstError: unknown;
+    let hasError = false;
+    for (const onChanged of this[onItemsChangedEventsSymbol]) {
+      try {
+        onChanged();
+      } catch (err) {
+        if (!hasError) {
+          firstError = err;
+          hasError = true;
+        }
+      }
+    }
+    if (hasError) {
+      throw firstError;
+    }
   }
 
   *#resolveItems(size: ConsoleSize | undefined): Iterable<WasmTextItem> {
     for (const provider of this[scopesSymbol]) {
       for (const item of provider[getItemsSymbol]()) {
+        if (this[isDisposedSymbol]) {
+          return;
+        }
         yield* resolveItem(item, size);
       }
     }
@@ -329,6 +387,11 @@ export class RenderInterval implements Disposable {
     if (this.#disposed) {
       throw new Error("Cannot call .start() on a disposed RenderInterval.");
     }
+    if (this.#container[isDisposedSymbol]) {
+      throw new Error(
+        "Cannot call .start() on a RenderInterval with a disposed StaticTextContainer.",
+      );
+    }
 
     const wasZero = this.#count === 0;
     this.#count++;
@@ -354,7 +417,9 @@ export class RenderInterval implements Disposable {
           this.#count--;
           if (this.#count === 0) {
             this.#markStop();
-            this.#container.refresh();
+            if (!this.#container[isDisposedSymbol]) {
+              this.#container.refresh();
+            }
           }
         }
       },
@@ -397,6 +462,10 @@ export class RenderInterval implements Disposable {
     let lastValue = this.#container.hasText();
     this.#containerSubscription = () => {
       if (this.#disposed || this.#count === 0) {
+        return;
+      }
+      if (this.#container[isDisposedSymbol]) {
+        this.#stopInterval();
         return;
       }
       const hasItems = this.#container.hasText();

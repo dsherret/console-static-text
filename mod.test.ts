@@ -4,6 +4,7 @@ import {
   RenderInterval,
   renderTextItems,
   StaticTextContainer,
+  StaticTextScope,
   stripAnsiCodes,
   type TextItem,
 } from "./mod.ts";
@@ -994,4 +995,192 @@ Deno.test("maybeConsoleSize prefers stderr and validates positive integer dimens
       Reflect.deleteProperty(process, "stdout");
     }
   }
+});
+
+Deno.test("StaticTextContainer disposal frees Wasm state, stops intervals, and guards reuse", async () => {
+  let writtenText = "";
+  let sizeCalls = 0;
+  const container = new StaticTextContainer(
+    (text) => {
+      writtenText += text;
+    },
+    () => {
+      sizeCalls++;
+      return { columns: 40, rows: 10 };
+    },
+  );
+  // keep undisposedInterval never-disposed so Deno's timer sanitizer genuinely
+  // verifies container[Symbol.dispose]() stops active timers
+  const undisposedInterval = new RenderInterval(container);
+  undisposedInterval.intervalMs = 5;
+  undisposedInterval.start();
+
+  const interval = new RenderInterval(container);
+  interval.intervalMs = 5;
+  const renderScope = interval.start();
+  const scope = container.createScope();
+  scope.setText("running");
+  assertEquals(vtsReplace(writtenText), "~MOVE0~~CLEAR_CDOWN~running~MOVE0~");
+  writtenText = "";
+
+  container[Symbol.dispose]();
+  // double disposal is a no-op
+  container[Symbol.dispose]();
+  assertEquals(writtenText, "");
+  assertEquals(container.hasText(), false);
+
+  // active intervals stopped ticking when container was disposed
+  const callsAfterDispose = sizeCalls;
+  await delay(25);
+  assertEquals(sizeCalls, callsAfterDispose);
+
+  // cleanup of previously created scopes and render scopes is safe after container disposal
+  scope.setText("ignored");
+  assertEquals(container.hasText(), false);
+  const expected = "Cannot use a disposed StaticTextContainer.";
+  assertThrows(() => scope.refresh(), Error, expected);
+  assertThrows(() => scope.logAbove("hi"), Error, expected);
+  assertThrows(
+    () => interval.start(),
+    Error,
+    "Cannot call .start() on a RenderInterval with a disposed StaticTextContainer.",
+  );
+  scope[Symbol.dispose]();
+  renderScope[Symbol.dispose]();
+  interval[Symbol.dispose]();
+
+  // operations on a disposed container throw clear JS errors instead of Wasm null-pointer errors
+  assertThrows(() => container.createScope(), Error, expected);
+  assertThrows(() => new StaticTextScope(container), Error, expected);
+  assertThrows(() => container.refresh(), Error, expected);
+  assertThrows(() => container.clear(), Error, expected);
+  assertThrows(() => container.renderRefreshText(), Error, expected);
+  assertThrows(() => container.renderClearText(), Error, expected);
+  assertThrows(() => container.logAbove("hi"), Error, expected);
+  assertThrows(() => container.logAbove([]), Error, expected);
+  assertThrows(() => container.withTempClear(() => {}), Error, expected);
+
+  const interval2 = new RenderInterval(container);
+  assertThrows(
+    () => interval2.start(),
+    Error,
+    "Cannot call .start() on a RenderInterval with a disposed StaticTextContainer.",
+  );
+});
+
+Deno.test("StaticTextContainer supports using declaration and re-entrant disposal", async () => {
+  // live `using` block disposes scope (clearing output) and then container in LIFO order
+  let writtenText = "";
+  let leakedRef: StaticTextContainer;
+  {
+    using container = new StaticTextContainer(
+      (text) => {
+        writtenText += text;
+      },
+      () => ({ columns: 40, rows: 10 }),
+    );
+    leakedRef = container;
+    using scope = container.createScope();
+    scope.setText("hello");
+    container.refresh();
+    assertEquals(vtsReplace(writtenText), "~MOVE0~~CLEAR_CDOWN~hello~MOVE0~");
+    writtenText = "";
+  }
+  assertEquals(vtsReplace(writtenText), "~MOVE0~~CLEAR_CDOWN~");
+  assertThrows(
+    () => leakedRef.refresh(),
+    Error,
+    "Cannot use a disposed StaticTextContainer.",
+  );
+
+  // re-entrant disposal during deferred item evaluation stops remaining items and skips Wasm call
+  let secondItemCalled = false;
+  let deferredWritten = "";
+  const container1 = new StaticTextContainer(
+    (text) => {
+      deferredWritten += text;
+    },
+    () => ({ columns: 40, rows: 10 }),
+  );
+  // omit `using` so Deno's timer sanitizer checks the interval stops on re-entrant dispose
+  const interval = new RenderInterval(container1);
+  interval.intervalMs = 5;
+  interval.start();
+  const scope1 = container1.createScope();
+  scope1.setText([
+    () => {
+      container1[Symbol.dispose]();
+      return "disposing";
+    },
+    () => {
+      secondItemCalled = true;
+      return "should not run";
+    },
+  ]);
+  assertEquals(secondItemCalled, false);
+  assertEquals(deferredWritten, "");
+  await delay(25);
+
+  // re-entrant disposal inside getConsoleSize during refresh and clear
+  let disposeOnSize = false;
+  const container2 = new StaticTextContainer(
+    () => {},
+    () => {
+      if (disposeOnSize) {
+        container2[Symbol.dispose]();
+      }
+      return { columns: 40, rows: 10 };
+    },
+  );
+  const scope2 = container2.createScope();
+  scope2.setText("hi");
+  container2.refresh();
+  disposeOnSize = true;
+  assertEquals(container2.renderClearText(), undefined);
+
+  const container3 = new StaticTextContainer(
+    () => {},
+    () => {
+      container3[Symbol.dispose]();
+      return { columns: 40, rows: 10 };
+    },
+  );
+  assertEquals(container3.renderRefreshText(), undefined);
+
+  // re-entrant disposal inside onWriteText during logAbove clear suppresses the logAbove write
+  let logAboveWrites = 0;
+  let disposeOnWrite = false;
+  const container4 = new StaticTextContainer(
+    () => {
+      logAboveWrites++;
+      if (disposeOnWrite) {
+        container4[Symbol.dispose]();
+      }
+    },
+    () => ({ columns: 40, rows: 10 }),
+  );
+  const scope4 = container4.createScope();
+  scope4.setText("pinned");
+  container4.refresh();
+  logAboveWrites = 0;
+  disposeOnWrite = true;
+  container4.logAbove("should not write after dispose");
+  assertEquals(logAboveWrites, 1);
+
+  // disposing inside withTempClear action does not fail in finally
+  let tempClearText = "";
+  const container5 = new StaticTextContainer(
+    (text) => {
+      tempClearText += text;
+    },
+    () => ({ columns: 40, rows: 10 }),
+  );
+  const scope5 = container5.createScope();
+  scope5.setText("hello");
+  container5.refresh();
+  tempClearText = "";
+  container5.withTempClear(() => {
+    container5[Symbol.dispose]();
+  });
+  assertEquals(vtsReplace(tempClearText), "~MOVE0~~CLEAR_CDOWN~");
 });
