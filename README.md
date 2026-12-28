@@ -34,12 +34,14 @@ scope.setText([
   "Some text",
   "Some very long text. ".repeat(10),
   () => `Time is: ${new Date()}`,
-  (consoleSize) => `Console size: ${consoleSize.rows}, ${consoleSize.columns}`,
+  (consoleSize) =>
+    `Console size: ${consoleSize?.rows}, ${consoleSize?.columns}`,
   () => {
     // or deferred and multiple lines.
     return [
       "Line 1",
-      (consoleSize) => (Math.random() * consoleSize.columns!).toString(),
+      (consoleSize) =>
+        (Math.random() * (consoleSize?.columns ?? 80)).toString(),
     ];
   },
 ]);
@@ -83,7 +85,7 @@ must force a refresh via `staticText.refresh()`.
 
 ## Hanging indentation
 
-Hanging indentation is possible by providing `TextItem` objects.
+Hanging indentation is possible by providing `DetailedTextItem` objects.
 
 ```ts
 import { staticText } from "@david/console-static-text";
