@@ -725,11 +725,15 @@ Deno.test("empty string TextItems render as blank lines and logAbove handles emp
     writtenText = "";
   };
 
+  let sizeCalls = 0;
   const container = new StaticTextContainer(
     (text) => {
       writtenText += text;
     },
-    () => ({ rows: 10, columns: 20 }),
+    () => {
+      sizeCalls++;
+      return { rows: 10, columns: 20 };
+    },
   );
   using scope = container.createScope();
 
@@ -747,11 +751,22 @@ Deno.test("empty string TextItems render as blank lines and logAbove handles emp
   container.refresh();
   assertText("~MOVE0~~CUP2~x\r\n\r\ny~MOVE0~");
 
-  // logAbove([]) and logAbove([() => []]) are no-ops without flicker-clearing
+  // logAbove([]) skips console size lookup and flicker-clearing;
+  // logAbove([() => []]) still resolves size for the deferred item without writing
+  const callsBeforeEmptyLog = sizeCalls;
   scope.logAbove([]);
   assertText("");
-  scope.logAbove([() => []]);
+  assertEquals(sizeCalls, callsBeforeEmptyLog);
+  let deferredSize: { rows: number; columns: number } | undefined;
+  scope.logAbove([
+    (size) => {
+      deferredSize = size;
+      return [];
+    },
+  ]);
   assertText("");
+  assertEquals(sizeCalls, callsBeforeEmptyLog + 1);
+  assertEquals(deferredSize, { rows: 10, columns: 20 });
 
   // logAbove("") emits a blank line above the pinned region
   scope.logAbove("");

@@ -193,6 +193,9 @@ export class StaticTextContainer implements Disposable {
     size?: ConsoleSize,
   ) {
     this.#assertNotDisposed();
+    if (typeof textOrItems !== "string" && textOrItems.length === 0) {
+      return;
+    }
     size ??= this.getConsoleSize();
     if (this[isDisposedSymbol]) {
       return;
