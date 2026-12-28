@@ -10,7 +10,7 @@ export type TextItem = string | DeferredItem | DetailedTextItem;
 /** Function called on each render. */
 export type DeferredItem = (
   size: ConsoleSize | undefined,
-) => TextItem | TextItem[];
+) => TextItem | ReadonlyArray<TextItem>;
 
 /** Item that also supports hanging indentation. */
 export interface DetailedTextItem {
@@ -39,6 +39,7 @@ const onItemsChangedEventsSymbol = Symbol();
 export class StaticTextScope implements Disposable {
   #container: StaticTextContainer;
   #items: TextItem[] = [];
+  #disposed = false;
 
   constructor(container: StaticTextContainer) {
     this.#container = container;
@@ -46,12 +47,32 @@ export class StaticTextScope implements Disposable {
   }
 
   [Symbol.dispose]() {
-    this.#items.length = 0; // clear
+    if (this.#disposed) {
+      return;
+    }
+    this.#disposed = true;
+    this.#items = [];
     const index = this.#container[scopesSymbol].indexOf(this);
     if (index >= 0) {
       this.#container[scopesSymbol].splice(index, 1);
-      this.#container.refresh();
-      this.#notifyContainerOnItemsChanged();
+      let refreshError: unknown;
+      let hasRefreshError = false;
+      try {
+        this.#container.refresh();
+      } catch (err) {
+        refreshError = err;
+        hasRefreshError = true;
+      }
+      try {
+        this.#notifyContainerOnItemsChanged();
+      } catch (err) {
+        if (!hasRefreshError) {
+          throw err;
+        }
+      }
+      if (hasRefreshError) {
+        throw refreshError;
+      }
     }
   }
 
@@ -64,31 +85,56 @@ export class StaticTextScope implements Disposable {
   /** Text with a render function. */
   setText(deferredText: DeferredItem): void;
   /** Sets the items for this scope. */
-  setText(items: TextItem[]): void;
-  setText(textOrItems: TextItem[] | string | DeferredItem): void {
+  setText(items: ReadonlyArray<TextItem>): void;
+  /** Sets the text or items for this scope. */
+  setText(textOrItems: ReadonlyArray<TextItem> | string | DeferredItem): void;
+  setText(textOrItems: ReadonlyArray<TextItem> | string | DeferredItem): void {
+    if (this.#disposed) {
+      return;
+    }
     if (typeof textOrItems === "string") {
       if (textOrItems.length === 0) {
-        textOrItems = [];
+        this.#items = [];
       } else {
-        textOrItems = [{ text: textOrItems }];
+        this.#items = [{ text: textOrItems }];
       }
-    } else if (textOrItems instanceof Function) {
-      textOrItems = [{ text: textOrItems }];
+    } else if (typeof textOrItems === "function") {
+      this.#items = [{ text: textOrItems }];
+    } else {
+      this.#items = [...textOrItems];
     }
-    this.#items = textOrItems;
     this.#notifyContainerOnItemsChanged();
   }
 
   #notifyContainerOnItemsChanged() {
+    let firstError: unknown;
+    let hasError = false;
     for (const onChanged of this.#container[onItemsChangedEventsSymbol]) {
-      onChanged();
+      try {
+        onChanged();
+      } catch (err) {
+        if (!hasError) {
+          firstError = err;
+          hasError = true;
+        }
+      }
+    }
+    if (hasError) {
+      throw firstError;
     }
   }
 
   /** Logs the provided text above the static text. */
   logAbove(text: string, size?: ConsoleSize): void;
-  logAbove(items: TextItem[], size?: ConsoleSize): void;
-  logAbove(textOrItems: TextItem[] | string, size?: ConsoleSize) {
+  logAbove(items: ReadonlyArray<TextItem>, size?: ConsoleSize): void;
+  logAbove(
+    textOrItems: ReadonlyArray<TextItem> | string,
+    size?: ConsoleSize,
+  ): void;
+  logAbove(
+    textOrItems: ReadonlyArray<TextItem> | string,
+    size?: ConsoleSize,
+  ) {
     this.#container.logAbove(textOrItems, size);
   }
 
@@ -103,7 +149,7 @@ export class StaticTextContainer {
   private readonly [scopesSymbol]: StaticTextScope[] = [];
   readonly #getConsoleSize: () => ConsoleSize | undefined;
   readonly #onWriteText: (text: string) => void;
-  private readonly [onItemsChangedEventsSymbol]: (() => void)[] = [];
+  private readonly [onItemsChangedEventsSymbol]: Set<() => void> = new Set();
 
   constructor(
     onWriteText: (text: string) => void,
@@ -130,9 +176,15 @@ export class StaticTextContainer {
 
   /** Logs the provided text above the static text. */
   logAbove(text: string, size?: ConsoleSize): void;
-  logAbove(items: TextItem[], size?: ConsoleSize): void;
-  logAbove(textOrItems: TextItem[] | string, size?: ConsoleSize): void;
-  logAbove(textOrItems: TextItem[] | string, size?: ConsoleSize) {
+  logAbove(items: ReadonlyArray<TextItem>, size?: ConsoleSize): void;
+  logAbove(
+    textOrItems: ReadonlyArray<TextItem> | string,
+    size?: ConsoleSize,
+  ): void;
+  logAbove(
+    textOrItems: ReadonlyArray<TextItem> | string,
+    size?: ConsoleSize,
+  ) {
     size ??= this.getConsoleSize();
     let detailedItem: WasmTextItem[];
     if (typeof textOrItems === "string") {
@@ -345,6 +397,9 @@ export class RenderInterval implements Disposable {
   #addSubscriptionToContainer() {
     let lastValue = this.#container.hasText();
     this.#containerSubscription = () => {
+      if (this.#disposed || this.#count === 0) {
+        return;
+      }
       const hasItems = this.#container.hasText();
       if (hasItems != lastValue) {
         lastValue = hasItems;
@@ -356,7 +411,7 @@ export class RenderInterval implements Disposable {
         }
       }
     };
-    this.#container[onItemsChangedEventsSymbol].push(
+    this.#container[onItemsChangedEventsSymbol].add(
       this.#containerSubscription,
     );
   }
@@ -365,12 +420,10 @@ export class RenderInterval implements Disposable {
     if (!this.#containerSubscription) {
       return;
     }
-    const events = this.#container[onItemsChangedEventsSymbol];
-    const removeIndex = events.indexOf(this.#containerSubscription);
-    if (removeIndex >= 0) {
-      events.splice(removeIndex, 1);
-      this.#containerSubscription = undefined;
-    }
+    this.#container[onItemsChangedEventsSymbol].delete(
+      this.#containerSubscription,
+    );
+    this.#containerSubscription = undefined;
   }
 }
 
@@ -388,7 +441,10 @@ export const staticText: StaticTextContainer = new StaticTextContainer(
 export const renderInterval: RenderInterval = new RenderInterval(staticText);
 
 /** Renders the text items to a string using no knowledge of a `StaticTextContainer`. */
-export function renderTextItems(items: TextItem[], size?: ConsoleSize): string {
+export function renderTextItems(
+  items: ReadonlyArray<TextItem>,
+  size?: ConsoleSize,
+): string {
   size ??= maybeConsoleSize();
   const wasmItems = Array.from(resolveItems(items, size));
   return static_text_render_once(wasmItems, size?.columns, size?.rows) ?? "";
@@ -422,15 +478,19 @@ function* resolveDeferred(
   size: ConsoleSize | undefined,
 ): Iterable<WasmTextItem> {
   const value = deferred(size);
-  if (value instanceof Array) {
+  if (isReadonlyArray(value)) {
     yield* resolveItems(value, size);
   } else {
     yield* resolveItem(value, size);
   }
 }
 
+function isReadonlyArray(value: unknown): value is ReadonlyArray<unknown> {
+  return Array.isArray(value);
+}
+
 function* resolveItems(
-  value: TextItem[],
+  value: ReadonlyArray<TextItem>,
   size: ConsoleSize | undefined,
 ): Iterable<WasmTextItem> {
   for (const item of value) {
@@ -446,9 +506,9 @@ function* resolveItem(
     if (item.length > 0) {
       yield { text: item };
     }
-  } else if (item instanceof Function) {
+  } else if (typeof item === "function") {
     yield* resolveDeferred(item, size);
-  } else if (item.text instanceof Function) {
+  } else if (typeof item.text === "function") {
     const hangingIndent = item.hangingIndent ?? 0;
     for (const value of resolveDeferred(item.text, size)) {
       yield {

@@ -1,4 +1,10 @@
-import { RenderInterval, StaticTextContainer } from "./mod.ts";
+import {
+  type DeferredItem,
+  RenderInterval,
+  renderTextItems,
+  StaticTextContainer,
+  type TextItem,
+} from "./mod.ts";
 import { assertEquals, assertStringIncludes, assertThrows } from "@std/assert";
 import { delay } from "@std/async/delay";
 
@@ -434,4 +440,218 @@ Deno.test("render interval cleans up subscription and timer if initial refresh t
   assertEquals(vtsReplace(writtenText), "~MOVE0~~CLEAR_CDOWN~ok 0~MOVE0~");
   await delay(20);
   assertEquals(tick > 1, true);
+});
+
+Deno.test("scope does not mutate caller arrays and handles frozen arrays", () => {
+  let writtenText = "";
+  const container = new StaticTextContainer(
+    (text) => {
+      writtenText += text;
+    },
+    () => ({ rows: 10, columns: 40 }),
+  );
+
+  const items: TextItem[] = ["first", "second"];
+  {
+    using scope = container.createScope();
+    scope.setText(items);
+    items.push("mutated externally");
+    container.refresh();
+    assertEquals(
+      vtsReplace(writtenText),
+      "~MOVE0~~CLEAR_CDOWN~first\r\nsecond~MOVE0~",
+    );
+    writtenText = "";
+  }
+  assertEquals(items, ["first", "second", "mutated externally"]);
+
+  const frozen = Object.freeze(["frozen item"]);
+  using interval = new RenderInterval(container);
+  interval.intervalMs = 5;
+  using _renderScope = interval.start();
+  {
+    using scope = container.createScope();
+    scope.setText(frozen);
+    assertEquals(container.hasText(), true);
+    scope.logAbove(frozen);
+  }
+  assertEquals(container.hasText(), false);
+  assertEquals(frozen, ["frozen item"]);
+  container.logAbove(frozen);
+  assertStringIncludes(
+    renderTextItems(frozen, { rows: 10, columns: 40 }),
+    "frozen item",
+  );
+  // deferred item returning a readonly array also works
+  assertStringIncludes(
+    renderTextItems([() => frozen], { rows: 10, columns: 40 }),
+    "frozen item",
+  );
+});
+
+Deno.test("disposed scope ignores setText and double disposal", () => {
+  const container = new StaticTextContainer(
+    () => {},
+    () => ({ rows: 10, columns: 40 }),
+  );
+  let hasTextCalls = 0;
+  const origHasText = container.hasText.bind(container);
+  container.hasText = () => {
+    hasTextCalls++;
+    return origHasText();
+  };
+
+  using interval = new RenderInterval(container);
+  interval.intervalMs = 5;
+  using _renderScope = interval.start();
+
+  const scope = container.createScope();
+  scope.setText("hello");
+  scope[Symbol.dispose]();
+  const callsAfterDispose = hasTextCalls;
+  scope[Symbol.dispose]();
+  assertEquals(hasTextCalls, callsAfterDispose);
+
+  scope.setText("after dispose");
+  assertEquals(hasTextCalls, callsAfterDispose);
+  assertEquals(origHasText(), false);
+});
+
+Deno.test("scope disposal stops all RenderIntervals and preserves original error if refresh throws", async () => {
+  let sizeCalls = 0;
+  let throwOnSize = false;
+  let sizeErrorCount = 0;
+  const container = new StaticTextContainer(
+    () => {},
+    () => {
+      sizeCalls++;
+      if (throwOnSize) {
+        sizeErrorCount++;
+        throw new Error(`size failed #${sizeErrorCount}`);
+      }
+      return { rows: 10, columns: 40 };
+    },
+  );
+  // omit `using` so Deno's timer sanitizer verifies both timers stop
+  const interval1 = new RenderInterval(container);
+  interval1.intervalMs = 5;
+  interval1.start();
+
+  const interval2 = new RenderInterval(container);
+  interval2.intervalMs = 5;
+  interval2.start();
+
+  const scope = container.createScope();
+  scope.setText("active");
+  throwOnSize = true;
+  // first error from refresh() must not be masked by listener refresh errors,
+  // and both intervals must still stop their timers
+  assertThrows(() => scope[Symbol.dispose](), Error, "size failed #1");
+  assertEquals(container.hasText(), false);
+
+  const callsAfterDispose = sizeCalls;
+  await delay(25);
+  assertEquals(sizeCalls, callsAfterDispose);
+});
+
+Deno.test("items-changed notification handles self-disposal", async () => {
+  let writes = 0;
+  const container = new StaticTextContainer(
+    () => {
+      writes++;
+    },
+    () => ({ rows: 10, columns: 40 }),
+  );
+  const interval1 = new RenderInterval(container);
+  interval1.intervalMs = 5;
+  interval1.start();
+
+  let tick = 0;
+  using interval2 = new RenderInterval(container);
+  interval2.intervalMs = 5;
+  using _renderScope2 = interval2.start();
+
+  using scope = container.createScope();
+  scope.setText(() => {
+    // interval1's listener runs first and disposes interval1 during refresh
+    interval1[Symbol.dispose]();
+    return `tick ${tick++}`;
+  });
+
+  // both interval1's refresh and interval2's initial refresh ran synchronously
+  assertEquals(tick, 2);
+  // interval2 must continue ticking on its own timer
+  await delay(25);
+  assertEquals(tick > 2, true);
+  assertEquals(writes > 1, true);
+});
+
+Deno.test("items-changed notification does not invoke a sibling RenderInterval disposed by an earlier listener", async () => {
+  let sizeCalls = 0;
+  const container = new StaticTextContainer(
+    () => {},
+    () => {
+      sizeCalls++;
+      return { rows: 10, columns: 40 };
+    },
+  );
+  using interval1 = new RenderInterval(container);
+  interval1.intervalMs = 5;
+  using _renderScope1 = interval1.start();
+
+  // omit `using` so Deno's timer sanitizer also catches if interval2 resurrects
+  const interval2 = new RenderInterval(container);
+  interval2.intervalMs = 5;
+  interval2.start();
+
+  using scope = container.createScope();
+  scope.setText(() => {
+    // interval1's listener runs first and disposes interval2 before interval2's
+    // listener is visited; interval2 must not be invoked or start a timer
+    interval2[Symbol.dispose]();
+    return "hello";
+  });
+
+  // stop interval1; only a resurrected interval2 could keep ticking
+  _renderScope1[Symbol.dispose]();
+  const callsAfterStop = sizeCalls;
+  await delay(25);
+  assertEquals(sizeCalls, callsAfterStop);
+});
+
+Deno.test("scope union overloads for setText and logAbove", () => {
+  let writtenText = "";
+  const container = new StaticTextContainer(
+    (text) => {
+      writtenText += text;
+    },
+    () => ({ rows: 10, columns: 40 }),
+  );
+  using scope = container.createScope();
+  const set = (v: ReadonlyArray<TextItem> | string | DeferredItem) =>
+    scope.setText(v);
+  const log = (v: ReadonlyArray<TextItem> | string) => scope.logAbove(v);
+
+  set(["a", "b"]);
+  container.refresh();
+  assertEquals(vtsReplace(writtenText), "~MOVE0~~CLEAR_CDOWN~a\r\nb~MOVE0~");
+
+  writtenText = "";
+  set("single");
+  container.refresh();
+  assertStringIncludes(writtenText, "single");
+
+  writtenText = "";
+  set(() => "deferred");
+  container.refresh();
+  assertStringIncludes(writtenText, "deferred");
+
+  writtenText = "";
+  log("logged");
+  assertStringIncludes(writtenText, "logged");
+
+  writtenText = "";
+  log(["logged 1", "logged 2"]);
+  assertStringIncludes(writtenText, "logged 1");
+  assertStringIncludes(writtenText, "logged 2");
 });
