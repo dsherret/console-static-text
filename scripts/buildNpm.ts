@@ -23,7 +23,7 @@ await build({
   package: {
     name: "console-static-text",
     // only used for publishing, so a placeholder is fine for local builds
-    version: Deno.args[0] ?? "0.0.0",
+    version: Deno.args[0]?.replace(/^v/, "") || "0.0.0",
     description: "Display text that stays at the bottom of the console.",
     license: "MIT",
     repository: {
