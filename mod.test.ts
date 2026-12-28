@@ -772,3 +772,130 @@ Deno.test("empty string TextItems render as blank lines and logAbove handles emp
   // smoke test stripAnsiCodes across the Wasm boundary
   assertEquals(stripAnsiCodes("\x1b[31mhello\x1b[0m ✅"), "hello ✅");
 });
+
+Deno.test("DetailedTextItem supports extra non-serializable properties and prototype getters", () => {
+  let textReads = 0;
+  let indentReads = 0;
+  class RowItem {
+    get text() {
+      textReads++;
+      return "getter row text";
+    }
+    get hangingIndent() {
+      indentReads++;
+      return 2;
+    }
+  }
+
+  const circular: Record<string, unknown> = {
+    text: "option with callback",
+    hangingIndent: 1,
+    onSelect: () => {},
+    tag: Symbol("tag"),
+  };
+  circular.self = circular;
+
+  const rendered = renderTextItems(
+    [
+      circular as unknown as TextItem,
+      new RowItem(),
+      {
+        text: () => circular as unknown as TextItem,
+        hangingIndent: 1,
+      },
+    ],
+    { columns: 12, rows: 10 },
+  );
+  assertEquals(textReads, 1);
+  assertEquals(indentReads, 1);
+  assertEquals(
+    vtsReplace(rendered),
+    "~MOVE0~~CLEAR_CDOWN~option with\r\n callback\r\ngetter row\r\n  text\r\noption with\r\n  callback~MOVE0~",
+  );
+});
+
+Deno.test("Wasm boundary handles out-of-range and non-finite dimensions and hangingIndent", () => {
+  // 65536 must clamp to u16::MAX rather than wrapping to 0
+  assertEquals(
+    vtsReplace(
+      renderTextItems(["hello world"], { columns: 65536, rows: 65536 }),
+    ),
+    "~MOVE0~~CLEAR_CDOWN~hello world~MOVE0~",
+  );
+
+  // Infinity and NaN dimensions act as unbounded rather than wrapping to 0
+  assertEquals(
+    vtsReplace(
+      renderTextItems(["hello world"], { columns: Infinity, rows: Infinity }),
+    ),
+    "~MOVE0~~CLEAR_CDOWN~hello world~MOVE0~",
+  );
+  assertEquals(
+    vtsReplace(
+      renderTextItems(["hello world"], { columns: NaN, rows: NaN }),
+    ),
+    "~MOVE0~~CLEAR_CDOWN~hello world~MOVE0~",
+  );
+
+  // negative rows clamp to 0 (renders nothing) rather than wrapping to 65535
+  assertEquals(
+    renderTextItems(["hello"], { columns: 10, rows: -1 }),
+    "",
+  );
+
+  // StaticTextContainer renderRefreshText and renderClearText also normalize dimensions
+  const container = new StaticTextContainer(
+    () => {},
+    () => ({ columns: 20, rows: 10 }),
+  );
+  using scope = container.createScope();
+  scope.setText(["line 1", "line 2"]);
+  assertEquals(
+    vtsReplace(
+      container.renderRefreshText({ columns: Infinity, rows: Infinity }) ?? "",
+    ),
+    "~MOVE0~~CLEAR_CDOWN~line 1\r\nline 2~MOVE0~",
+  );
+  assertEquals(
+    vtsReplace(
+      container.renderClearText({ columns: Infinity, rows: Infinity }) ?? "",
+    ),
+    "~MOVE0~~CUP1~~CLEAR_CDOWN~",
+  );
+  assertEquals(
+    vtsReplace(
+      container.renderRefreshText({ columns: 65536, rows: NaN }) ?? "",
+    ),
+    "~MOVE0~~CLEAR_CDOWN~line 1\r\nline 2~MOVE0~",
+  );
+  assertEquals(
+    vtsReplace(container.renderClearText({ columns: NaN, rows: 65536 }) ?? ""),
+    "~MOVE0~~CUP1~~CLEAR_CDOWN~",
+  );
+  assertEquals(
+    container.renderRefreshText({ columns: 10, rows: -1 }),
+    undefined,
+  );
+
+  // negative, float, non-finite, and oversized hangingIndent are normalized cleanly;
+  // 65538 would wrap to 2 under mod-65536 instead of clamping to u16::MAX
+  assertEquals(
+    vtsReplace(
+      renderTextItems(
+        [
+          { text: "aaaa bbbb cccc", hangingIndent: -3 },
+          { text: "aaaa bbbb cccc", hangingIndent: 2.9 },
+          { text: "aaaa bbbb cccc", hangingIndent: NaN },
+          { text: "aaaa bbbb cccc", hangingIndent: Infinity },
+          { text: "aaaa bbbb cccc", hangingIndent: 65538 },
+          {
+            text: () => ({ text: "aaaa bbbb cccc", hangingIndent: 2 }),
+            hangingIndent: -5,
+          },
+        ],
+        { columns: 10, rows: 20 },
+      ),
+    ),
+    "~MOVE0~~CLEAR_CDOWN~aaaa bbbb\r\ncccc\r\naaaa bbbb\r\n  cccc\r\naaaa bbbb\r\ncccc\r\naaaa bbbb\r\ncccc\r\naaaa bbbb\r\ncccc\r\naaaa bbbb\r\n  cccc~MOVE0~",
+  );
+});

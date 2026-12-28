@@ -505,15 +505,27 @@ function* resolveItem(
     yield { text: item };
   } else if (typeof item === "function") {
     yield* resolveDeferred(item, size);
-  } else if (typeof item.text === "function") {
-    const hangingIndent = item.hangingIndent ?? 0;
-    for (const value of resolveDeferred(item.text, size)) {
-      yield {
-        ...value,
-        hangingIndent: hangingIndent + (value.hangingIndent ?? 0),
-      };
-    }
   } else {
-    yield item as WasmTextItem;
+    const text = item.text;
+    const indent = normalizeIndent(item.hangingIndent);
+    if (typeof text === "function") {
+      for (const value of resolveDeferred(text, size)) {
+        const totalIndent = normalizeIndent(
+          indent + (value.hangingIndent ?? 0),
+        );
+        yield totalIndent > 0
+          ? { text: value.text, hangingIndent: totalIndent }
+          : { text: value.text };
+      }
+    } else {
+      yield indent > 0 ? { text, hangingIndent: indent } : { text };
+    }
   }
+}
+
+function normalizeIndent(value: number | undefined): number {
+  if (value == null || !Number.isFinite(value) || value <= 0) {
+    return 0;
+  }
+  return Math.min(Math.trunc(value), 65_535);
 }
