@@ -1,5 +1,6 @@
 import {
   type DeferredItem,
+  maybeConsoleSize,
   RenderInterval,
   renderTextItems,
   StaticTextContainer,
@@ -898,4 +899,99 @@ Deno.test("Wasm boundary handles out-of-range and non-finite dimensions and hang
     ),
     "~MOVE0~~CLEAR_CDOWN~aaaa bbbb\r\ncccc\r\naaaa bbbb\r\n  cccc\r\naaaa bbbb\r\ncccc\r\naaaa bbbb\r\ncccc\r\naaaa bbbb\r\ncccc\r\naaaa bbbb\r\n  cccc~MOVE0~",
   );
+});
+
+Deno.test("maybeConsoleSize prefers stderr and validates positive integer dimensions", () => {
+  const origStderr = Object.getOwnPropertyDescriptor(process, "stderr");
+  const origStdout = Object.getOwnPropertyDescriptor(process, "stdout");
+  const setStreams = (stderr: unknown, stdout: unknown) => {
+    Object.defineProperty(process, "stderr", {
+      value: stderr,
+      configurable: true,
+    });
+    Object.defineProperty(process, "stdout", {
+      value: stdout,
+      configurable: true,
+    });
+  };
+
+  try {
+    // prefers stderr over stdout when both are valid TTYs
+    setStreams(
+      { isTTY: true, columns: 100, rows: 30 },
+      { isTTY: true, columns: 80, rows: 24 },
+    );
+    assertEquals(maybeConsoleSize(), { columns: 100, rows: 30 });
+
+    // falls back to stdout when stderr reports 0x0 or undefined dimensions
+    setStreams(
+      { isTTY: true, columns: 0, rows: 0 },
+      { isTTY: true, columns: 80, rows: 24 },
+    );
+    assertEquals(maybeConsoleSize(), { columns: 80, rows: 24 });
+
+    setStreams(
+      { isTTY: true, columns: undefined, rows: undefined },
+      { isTTY: true, columns: 80, rows: 24 },
+    );
+    assertEquals(maybeConsoleSize(), { columns: 80, rows: 24 });
+
+    // falls back to stdout when stderr is missing, throws on access, or throws on isTTY
+    setStreams(undefined, { isTTY: true, columns: 90, rows: 25 });
+    assertEquals(maybeConsoleSize(), { columns: 90, rows: 25 });
+
+    Object.defineProperty(process, "stderr", {
+      get() {
+        throw new Error("EBADF");
+      },
+      configurable: true,
+    });
+    assertEquals(maybeConsoleSize(), { columns: 90, rows: 25 });
+
+    setStreams(
+      {
+        get isTTY() {
+          throw new Error("boom");
+        },
+      },
+      { isTTY: true, columns: 90, rows: 25 },
+    );
+    assertEquals(maybeConsoleSize(), { columns: 90, rows: 25 });
+
+    // returns undefined when neither stream has valid positive integer dimensions
+    setStreams(
+      { isTTY: true, columns: 0, rows: 24 },
+      { isTTY: true, columns: 80, rows: 0 },
+    );
+    assertEquals(maybeConsoleSize(), undefined);
+
+    setStreams(
+      { isTTY: true, columns: -1, rows: 24 },
+      { isTTY: true, columns: 80, rows: -Infinity },
+    );
+    assertEquals(maybeConsoleSize(), undefined);
+
+    setStreams(
+      { isTTY: true, columns: NaN, rows: 24 },
+      { isTTY: true, columns: Infinity, rows: 24 },
+    );
+    assertEquals(maybeConsoleSize(), undefined);
+
+    setStreams(
+      { isTTY: true, columns: 80, rows: 0.5 },
+      { isTTY: false, columns: 80, rows: 24 },
+    );
+    assertEquals(maybeConsoleSize(), undefined);
+  } finally {
+    if (origStderr) {
+      Object.defineProperty(process, "stderr", origStderr);
+    } else {
+      Reflect.deleteProperty(process, "stderr");
+    }
+    if (origStdout) {
+      Object.defineProperty(process, "stdout", origStdout);
+    } else {
+      Reflect.deleteProperty(process, "stdout");
+    }
+  }
 });
