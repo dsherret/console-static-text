@@ -1,5 +1,5 @@
 import { RenderInterval, StaticTextContainer } from "./mod.ts";
-import { assertEquals, assertStringIncludes } from "@std/assert";
+import { assertEquals, assertStringIncludes, assertThrows } from "@std/assert";
 import { delay } from "@std/async/delay";
 
 function createVtsReplacements() {
@@ -296,4 +296,142 @@ Deno.test("deferred rendering", () => {
   assertText("~MOVE0~New: 0~MOVE0~");
   scope.refresh();
   assertText("~MOVE0~New: 1~MOVE0~");
+});
+
+Deno.test("render interval starts ticking when container already has text", async () => {
+  let writtenText: string = "";
+  const assertText = (text: string) => {
+    assertEquals(vtsReplace(writtenText), text);
+    writtenText = "";
+  };
+
+  const container = new StaticTextContainer(
+    (text) => {
+      writtenText += text;
+    },
+    () => ({ rows: 10, columns: 20 }),
+  );
+  using scope = container.createScope();
+  let tick = 0;
+  scope.setText(() => `tick ${tick++}`);
+
+  using interval = new RenderInterval(container);
+  interval.intervalMs = 5;
+  {
+    using _renderScope = interval.start();
+    assertText("~MOVE0~~CLEAR_CDOWN~tick 0~MOVE0~");
+    await delay(25);
+    assertEquals(tick > 1, true);
+    assertStringIncludes(writtenText, "tick 1");
+    writtenText = "";
+  }
+
+  // restarting while the container still has text should also tick
+  const tickBeforeRestart = tick;
+  writtenText = "";
+  {
+    using _renderScope = interval.start();
+    await delay(25);
+    assertEquals(tick > tickBeforeRestart + 1, true);
+    assertStringIncludes(writtenText, `tick ${tickBeforeRestart + 1}`);
+  }
+});
+
+Deno.test("render interval does not leak timer on re-entrant clear during refresh", async () => {
+  let sizeCalls = 0;
+  const container = new StaticTextContainer(
+    () => {},
+    () => {
+      sizeCalls++;
+      return { rows: 10, columns: 20 };
+    },
+  );
+  // intentionally omit `using` so Deno's timer sanitizer also catches any leak
+  const interval = new RenderInterval(container);
+  interval.intervalMs = 5;
+  interval.start();
+  const scope = container.createScope();
+  scope.setText(() => {
+    scope.setText("");
+    return "transient";
+  });
+
+  const callsAfterSet = sizeCalls;
+  await delay(25);
+  assertEquals(sizeCalls, callsAfterSet);
+});
+
+Deno.test("render interval does not leak timer on re-entrant dispose during refresh", async () => {
+  let sizeCalls = 0;
+  const container = new StaticTextContainer(
+    () => {},
+    () => {
+      sizeCalls++;
+      return { rows: 10, columns: 20 };
+    },
+  );
+  const interval = new RenderInterval(container);
+  interval.intervalMs = 5;
+  using scope = container.createScope();
+  scope.setText(() => {
+    interval[Symbol.dispose]();
+    return "disposing";
+  });
+
+  const renderScope = interval.start();
+  const callsAfterStart = sizeCalls;
+  await delay(25);
+  assertEquals(sizeCalls, callsAfterStart);
+  // disposing the returned scope after the interval was disposed is a no-op
+  renderScope[Symbol.dispose]();
+  assertEquals(sizeCalls, callsAfterStart);
+
+  // also verify re-entrant dispose followed by a throw
+  const interval2 = new RenderInterval(container);
+  interval2.intervalMs = 5;
+  scope.setText(() => {
+    interval2[Symbol.dispose]();
+    throw new Error("boom after dispose");
+  });
+  assertThrows(() => interval2.start(), Error, "boom after dispose");
+  const callsAfterThrow = sizeCalls;
+  await delay(25);
+  assertEquals(sizeCalls, callsAfterThrow);
+  assertThrows(
+    () => interval2.start(),
+    Error,
+    "Cannot call .start() on a disposed RenderInterval.",
+  );
+});
+
+Deno.test("render interval cleans up subscription and timer if initial refresh throws", async () => {
+  let writtenText: string = "";
+  const container = new StaticTextContainer(
+    (text) => {
+      writtenText += text;
+    },
+    () => ({ rows: 10, columns: 20 }),
+  );
+  using scope = container.createScope();
+  let tick = 0;
+  scope.setText(() => {
+    throw new Error("boom");
+  });
+
+  using interval = new RenderInterval(container);
+  interval.intervalMs = 5;
+  assertThrows(() => interval.start(), Error, "boom");
+
+  // changing items after the failed start should not trigger a leaked subscription
+  scope.setText("");
+  scope.setText(() => `ok ${tick++}`);
+  await delay(20);
+  assertEquals(writtenText, "");
+  assertEquals(tick, 0);
+
+  // starting again after recovery should work cleanly with a single subscription
+  using _renderScope = interval.start();
+  assertEquals(vtsReplace(writtenText), "~MOVE0~~CLEAR_CDOWN~ok 0~MOVE0~");
+  await delay(20);
+  assertEquals(tick > 1, true);
 });

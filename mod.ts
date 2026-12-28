@@ -243,8 +243,9 @@ export class RenderInterval implements Disposable {
   }
 
   [Symbol.dispose]() {
-    this.#markStop();
     this.#disposed = true;
+    this.#count = 0;
+    this.#markStop();
   }
 
   /** Gets how often this interval will refresh the output.
@@ -278,11 +279,22 @@ export class RenderInterval implements Disposable {
       throw new Error("Cannot call .start() on a disposed RenderInterval.");
     }
 
-    if (this.#count === 0) {
-      this.#markStart();
+    const wasZero = this.#count === 0;
+    this.#count++;
+    if (wasZero) {
+      try {
+        this.#markStart();
+      } catch (err) {
+        if (!this.#disposed) {
+          this.#count--;
+          if (this.#count === 0) {
+            this.#markStop();
+          }
+        }
+        throw err;
+      }
     }
 
-    this.#count++;
     let hasCalled = false;
     return {
       [Symbol.dispose]: () => {
@@ -301,7 +313,7 @@ export class RenderInterval implements Disposable {
   #markStart() {
     this.#addSubscriptionToContainer();
     if (this.#container.hasText()) {
-      this.#container.refresh();
+      this.#startInterval();
     }
   }
 
@@ -311,10 +323,15 @@ export class RenderInterval implements Disposable {
   }
 
   #startInterval() {
-    this.#container.refresh();
+    if (this.#intervalId != null) {
+      return;
+    }
+    // register the interval before refreshing so a re-entrant clear or dispose
+    // during refresh can stop it via #stopInterval()
     this.#intervalId = setInterval(() => {
       this.#container.refresh();
     }, this.#intervalMs);
+    this.#container.refresh();
   }
 
   #stopInterval() {
