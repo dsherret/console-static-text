@@ -56,14 +56,15 @@ impl StaticTextContainer {
     rows: Option<usize>,
   ) -> Result<Option<String>, JsValue> {
     let items: Vec<WasmTextItem> = serde_wasm_bindgen::from_value(items)?;
+    let size = ConsoleSize {
+      cols: cols.map(|c| c as u16),
+      rows: rows.map(|c| c as u16),
+    };
+    if items.is_empty() {
+      return Ok(self.text.render_clear_with_size(size));
+    }
     let items = items.iter().map(|t| t.as_text_item()).collect::<Vec<_>>();
-    Ok(self.text.render_items_with_size(
-      items.iter(),
-      ConsoleSize {
-        cols: cols.map(|c| c as u16),
-        rows: rows.map(|c| c as u16),
-      },
-    ))
+    Ok(self.text.render_items_with_size(items.iter(), size))
   }
 
   pub fn clear_text(
@@ -85,6 +86,9 @@ pub fn static_text_render_once(
   rows: Option<usize>,
 ) -> Result<Option<String>, JsValue> {
   let items: Vec<WasmTextItem> = serde_wasm_bindgen::from_value(items)?;
+  if items.is_empty() {
+    return Ok(None);
+  }
   let items = items.iter().map(|t| t.as_text_item()).collect::<Vec<_>>();
   let mut static_text = ConsoleStaticText::new(move || ConsoleSize {
     cols: cols.map(|c| c as u16),
