@@ -64,7 +64,7 @@ renderInterval.intervalMs = 30;
 
 async function download() {
   using _renderScope = renderInterval.start(); // updates the displayed text periodically
-  // make sure these are after so it's disposed before the render scope
+  // make sure these are after so they're disposed before the render scope
   using timeScope = staticText.createScope();
   using downloadScope = staticText.createScope();
   const startTime = Date.now();
@@ -108,6 +108,6 @@ text to wrap with hanging indentation.
 ## Singleton and instances
 
 By default, the library has two exports that are singletons around
-stderr—`staticText` and `renderInterval`. These are an instance of
+stderr—`staticText` and `renderInterval`. These are instances of
 `StaticTextContainer` and `RenderInterval` respectively. New instances of these
 classes can be created and used instead of the singletons if you wish.
