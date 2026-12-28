@@ -3,6 +3,7 @@ import {
   RenderInterval,
   renderTextItems,
   StaticTextContainer,
+  stripAnsiCodes,
   type TextItem,
 } from "./mod.ts";
 import { assertEquals, assertStringIncludes, assertThrows } from "@std/assert";
@@ -174,7 +175,7 @@ Deno.test("render interval refreshes on disposal", () => {
     container.refresh();
     assertText("~MOVE0~~CLEAR_CDOWN~Downloading...~MOVE0~");
   }
-  assertText("~MOVE0~~CLEAR_UNTIL_NEWLINE~~MOVE0~");
+  assertText("~MOVE0~~CLEAR_CDOWN~");
 });
 
 Deno.test("render interval no using, doesn't leak interval", async () => {
@@ -230,7 +231,7 @@ Deno.test("render interval starts and stops", async () => {
   // transitioning to no-items flushes clearance ANSI before the
   // interval stops, so the previously drawn pinned region is cleared
   // off screen rather than lingering as stale scrollback.
-  assertText("~MOVE0~~CLEAR_UNTIL_NEWLINE~~MOVE0~");
+  assertText("~MOVE0~~CLEAR_CDOWN~");
   scope.setText("New"); // immediate render because interval restarts
   assertText("~MOVE0~New~MOVE0~");
 });
@@ -261,7 +262,7 @@ Deno.test("render interval clears pinned region on transition to empty", async (
   // transition to empty: clearance should fire synchronously from the
   // setText call (via the subscription), not deferred to a later tick.
   scope.setText("");
-  assertText("~MOVE0~~CLEAR_UNTIL_NEWLINE~~MOVE0~");
+  assertText("~MOVE0~~CLEAR_CDOWN~");
 
   // no further writes happen even after waiting past several tick intervals —
   // the interval was stopped when items went empty, so it's not redrawing.
@@ -654,4 +655,120 @@ Deno.test("scope union overloads for setText and logAbove", () => {
   log(["logged 1", "logged 2"]);
   assertStringIncludes(writtenText, "logged 1");
   assertStringIncludes(writtenText, "logged 2");
+});
+
+Deno.test("empty items clear state and omit spurious output", () => {
+  let writtenText = "";
+  const assertText = (text: string) => {
+    assertEquals(vtsReplace(writtenText), text);
+    writtenText = "";
+  };
+
+  let size = { rows: 10, columns: 20 };
+  const container = new StaticTextContainer(
+    (text) => {
+      writtenText += text;
+    },
+    () => size,
+  );
+
+  // untouched container emits nothing on refresh, clear, or empty scope disposal
+  container.refresh();
+  assertText("");
+  container.clear();
+  assertText("");
+  {
+    using _emptyScope = container.createScope();
+  }
+  assertText("");
+
+  // withTempClear and logAbove on an empty container do not emit trailing clear sequences
+  container.logAbove("hello");
+  assertText("~MOVE0~~CLEAR_CDOWN~hello~MOVE0~\r\n");
+
+  // multi-line pinned text clears cleanly and leaves no lingering state
+  const scope = container.createScope();
+  scope.setText(["line 1", "line 2"]);
+  container.refresh();
+  assertText("~MOVE0~~CLEAR_CDOWN~line 1\r\nline 2~MOVE0~");
+
+  scope.setText("");
+  container.refresh();
+  assertText("~MOVE0~~CUP1~~CLEAR_CDOWN~");
+
+  // subsequent clear or resize + refresh emits nothing when already empty
+  container.clear();
+  assertText("");
+  size = { rows: 15, columns: 30 };
+  container.refresh();
+  assertText("");
+
+  // deferred returning [] also clears
+  scope.setText("active");
+  container.refresh();
+  assertText("~MOVE0~~CLEAR_CDOWN~active~MOVE0~");
+  scope.setText(() => []);
+  container.refresh();
+  assertText("~MOVE0~~CLEAR_CDOWN~");
+  scope[Symbol.dispose]();
+  assertText("");
+
+  assertEquals(renderTextItems([], { rows: 10, columns: 20 }), "");
+});
+
+Deno.test("empty string TextItems render as blank lines and logAbove handles empty inputs", () => {
+  let writtenText = "";
+  const assertText = (text: string) => {
+    assertEquals(vtsReplace(writtenText), text);
+    writtenText = "";
+  };
+
+  const container = new StaticTextContainer(
+    (text) => {
+      writtenText += text;
+    },
+    () => ({ rows: 10, columns: 20 }),
+  );
+  using scope = container.createScope();
+
+  scope.setText(["header", "", "body"]);
+  container.refresh();
+  assertText("~MOVE0~~CLEAR_CDOWN~header\r\n\r\nbody~MOVE0~");
+
+  scope.setText([{ text: "a" }, { text: "" }, { text: "b" }]);
+  container.refresh();
+  assertText(
+    "~MOVE0~~CUP2~a~CLEAR_UNTIL_NEWLINE~\r\n\r\nb~CLEAR_UNTIL_NEWLINE~~MOVE0~",
+  );
+
+  scope.setText(["x", () => "", "y"]);
+  container.refresh();
+  assertText("~MOVE0~~CUP2~x\r\n\r\ny~MOVE0~");
+
+  // logAbove([]) and logAbove([() => []]) are no-ops without flicker-clearing
+  scope.logAbove([]);
+  assertText("");
+  scope.logAbove([() => []]);
+  assertText("");
+
+  // logAbove("") emits a blank line above the pinned region
+  scope.logAbove("");
+  assertText(
+    "~MOVE0~~CUP2~~CLEAR_CDOWN~~MOVE0~~CLEAR_CDOWN~~MOVE0~\r\n~MOVE0~x\r\n\r\ny~MOVE0~",
+  );
+
+  // logAbove with embedded empty string preserves the blank line
+  scope.logAbove(["top", "", "bottom"]);
+  assertText(
+    "~MOVE0~~CUP2~~CLEAR_CDOWN~~MOVE0~~CLEAR_CDOWN~top\r\n\r\nbottom~MOVE0~\r\n~MOVE0~x\r\n\r\ny~MOVE0~",
+  );
+
+  // renderTextItems preserves blank lines
+  assertEquals(
+    vtsReplace(renderTextItems(["one", "", "two"], { rows: 10, columns: 20 })),
+    "~MOVE0~~CLEAR_CDOWN~one\r\n\r\ntwo~MOVE0~",
+  );
+
+  // smoke test stripAnsiCodes across the Wasm boundary
+  assertEquals(stripAnsiCodes("\x1b[31mhello\x1b[0m ✅"), "hello ✅");
 });

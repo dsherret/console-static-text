@@ -188,13 +188,12 @@ export class StaticTextContainer {
     size ??= this.getConsoleSize();
     let detailedItem: WasmTextItem[];
     if (typeof textOrItems === "string") {
-      if (textOrItems.length === 0) {
-        detailedItem = [];
-      } else {
-        detailedItem = [{ text: textOrItems }];
-      }
+      detailedItem = [{ text: textOrItems }];
     } else {
       detailedItem = Array.from(resolveItems(textOrItems, size));
+    }
+    if (detailedItem.length === 0) {
+      return;
     }
     this.withTempClear(() => {
       this[renderOnceSymbol](detailedItem, size);
@@ -503,9 +502,7 @@ function* resolveItem(
   size: ConsoleSize | undefined,
 ): Iterable<WasmTextItem> {
   if (typeof item === "string") {
-    if (item.length > 0) {
-      yield { text: item };
-    }
+    yield { text: item };
   } else if (typeof item === "function") {
     yield* resolveDeferred(item, size);
   } else if (typeof item.text === "function") {
@@ -516,7 +513,7 @@ function* resolveItem(
         hangingIndent: hangingIndent + (value.hangingIndent ?? 0),
       };
     }
-  } else if (item.text.length > 0) {
+  } else {
     yield item as WasmTextItem;
   }
 }
